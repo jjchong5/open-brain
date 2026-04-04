@@ -1,0 +1,2 @@
+-- Placeholder seed file.
+-- Intentionally empty so `supabase db reset` succeeds without requiring sample data.
