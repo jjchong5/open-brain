@@ -2,10 +2,14 @@ node_modules/
 .tmp/
 tmp/
 output/
+open-brain-app-summary.pdf
 
 supabase/.temp/
 .claude/settings.local.json
 .vscode/
+.env
+.env.*
+!.env.example
 
 .DS_Store
 Thumbs.db
