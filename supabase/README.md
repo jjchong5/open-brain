@@ -13,6 +13,7 @@ This directory contains the database and Edge Function pieces for this Open Brai
 Apply the migration files in `supabase/migrations/` to create:
 
 - The core `thoughts` table and `match_thoughts` / `upsert_thought` functions
+- The `daily_reports` table for durable day summaries
 - Professional CRM tables
 - Job Hunt tables
 

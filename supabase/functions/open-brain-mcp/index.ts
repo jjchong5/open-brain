@@ -350,6 +350,143 @@ server.registerTool(
   }
 );
 
+// Tool 5: Upsert Daily Report
+server.registerTool(
+  "upsert_daily_report",
+  {
+    title: "Upsert Daily Report",
+    description:
+      "Create or replace a daily report for a specific date. Use this for end-of-day summaries, digests, or merged activity reports.",
+    inputSchema: {
+      report_date: z.string().describe("Report date in YYYY-MM-DD format"),
+      summary_markdown: z.string().describe("Readable markdown summary for the day"),
+      highlights_json: z
+        .array(z.string())
+        .optional()
+        .default([])
+        .describe("Short highlight bullets for the day"),
+      sources_json: z
+        .array(z.string())
+        .optional()
+        .default([])
+        .describe("Source systems or artifacts used to build the report"),
+      metadata: z
+        .record(z.string(), z.unknown())
+        .optional()
+        .default({})
+        .describe("Optional structured metadata such as source counts or task suggestions"),
+    },
+  },
+  async ({ report_date, summary_markdown, highlights_json, sources_json, metadata }) => {
+    try {
+      const { data, error } = await supabase
+        .from("daily_reports")
+        .upsert(
+          {
+            report_date,
+            summary_markdown,
+            highlights_json,
+            sources_json,
+            metadata,
+          },
+          { onConflict: "report_date" }
+        )
+        .select("id, report_date, updated_at")
+        .single();
+
+      if (error) {
+        return {
+          content: [{ type: "text" as const, text: `Failed to upsert daily report: ${error.message}` }],
+          isError: true,
+        };
+      }
+
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: `Saved daily report for ${data.report_date} (id: ${data.id}, updated: ${new Date(data.updated_at).toLocaleString()})`,
+          },
+        ],
+      };
+    } catch (err: unknown) {
+      return {
+        content: [{ type: "text" as const, text: `Error: ${(err as Error).message}` }],
+        isError: true,
+      };
+    }
+  }
+);
+
+// Tool 6: Get Daily Report
+server.registerTool(
+  "get_daily_report",
+  {
+    title: "Get Daily Report",
+    description:
+      "Fetch a stored daily report for a specific date, or the most recent one if no date is provided.",
+    inputSchema: {
+      report_date: z.string().optional().describe("Report date in YYYY-MM-DD format"),
+    },
+  },
+  async ({ report_date }) => {
+    try {
+      let q = supabase
+        .from("daily_reports")
+        .select("report_date, summary_markdown, highlights_json, sources_json, metadata, created_at, updated_at")
+        .order("report_date", { ascending: false })
+        .limit(1);
+
+      if (report_date) {
+        q = q.eq("report_date", report_date);
+      }
+
+      const { data, error } = await q.maybeSingle();
+
+      if (error) {
+        return {
+          content: [{ type: "text" as const, text: `Failed to fetch daily report: ${error.message}` }],
+          isError: true,
+        };
+      }
+
+      if (!data) {
+        return {
+          content: [{ type: "text" as const, text: report_date ? `No daily report found for ${report_date}.` : "No daily reports found." }],
+        };
+      }
+
+      const highlights = Array.isArray(data.highlights_json) && data.highlights_json.length
+        ? `Highlights:\n${(data.highlights_json as string[]).map((item) => `- ${item}`).join("\n")}\n\n`
+        : "";
+      const sources = Array.isArray(data.sources_json) && data.sources_json.length
+        ? `Sources: ${(data.sources_json as string[]).join(", ")}\n`
+        : "";
+
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text:
+              `Daily report for ${data.report_date}\n` +
+              `Created: ${new Date(data.created_at).toLocaleString()}\n` +
+              `Updated: ${new Date(data.updated_at).toLocaleString()}\n` +
+              sources +
+              "\n" +
+              highlights +
+              data.summary_markdown,
+          },
+        ],
+      };
+    } catch (err: unknown) {
+      return {
+        content: [{ type: "text" as const, text: `Error: ${(err as Error).message}` }],
+        isError: true,
+      };
+    }
+  }
+);
+
 // --- Hono App with Auth Check ---
 
 const app = new Hono();
