@@ -1,0 +1,410 @@
+# OPEN BRAIN - PYTHON SOURCE CODE
+# Copy each section below to the corresponding file in src/
+#
+# Usage:
+#   1. Create src/collector.py and paste COLLECTOR section
+#   2. Create src/summarizer.py and paste SUMMARIZER section
+#   3. Create src/exporter.py and paste EXPORTER section
+#   4. Create src/scheduler.py and paste SCHEDULER section
+
+# ============================================================================
+# src/collector.py - COLLECTOR SECTION
+# ============================================================================
+
+#!/usr/bin/env python3
+"""
+Collector: Extract session metadata from ~/.claude/projects/ JSONL files.
+Reads Claude Code session logs and extracts metadata for SQLite storage.
+"""
+
+import json
+import sqlite3
+from pathlib import Path
+from datetime import datetime
+from dataclasses import dataclass
+from typing import Optional
+
+@dataclass
+class SessionMetadata:
+    session_id: str
+    date: str
+    device: str
+    project: str
+    model: str
+    tokens_input: int
+    tokens_output: int
+    turns: int
+    task_summary: Optional[str] = None
+    status: str = "pending"
+    exported_at: Optional[str] = None
+
+class SessionCollector:
+    def __init__(self, db_path: str = "./logs/sessions.db"):
+        self.db_path = db_path
+        self.claude_projects_dir = Path.home() / ".claude" / "projects"
+        self._init_db()
+
+    def _init_db(self):
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS sessions (
+                session_id TEXT PRIMARY KEY,
+                date TEXT,
+                device TEXT,
+                project TEXT,
+                model TEXT,
+                tokens_input INTEGER,
+                tokens_output INTEGER,
+                turns INTEGER,
+                task_summary TEXT,
+                status TEXT,
+                exported_at TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
+                task_summary, project, content=sessions, content_rowid=rowid
+            )
+        """)
+        conn.commit()
+        conn.close()
+
+    def collect_from_local(self, device_name: str = "LOCAL") -> list:
+        sessions = []
+        if not self.claude_projects_dir.exists():
+            print(f"⚠️  {self.claude_projects_dir} not found")
+            return sessions
+
+        for jsonl_file in self.claude_projects_dir.glob("**/*.jsonl"):
+            try:
+                session_id = jsonl_file.stem
+                metadata = self._parse_jsonl(jsonl_file, device_name)
+                if metadata:
+                    sessions.append(metadata)
+            except Exception as e:
+                print(f"❌ Error parsing {jsonl_file}: {e}")
+
+        return sessions
+
+    def _parse_jsonl(self, jsonl_path: Path, device_name: str) -> Optional[SessionMetadata]:
+        input_tokens = 0
+        output_tokens = 0
+        turns = 0
+        model = "unknown"
+        first_timestamp = None
+
+        try:
+            with open(jsonl_path, "r") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    entry = json.loads(line)
+                    
+                    if "model" in entry:
+                        model = entry["model"]
+                    if "input_tokens" in entry:
+                        input_tokens += entry["input_tokens"]
+                    if "output_tokens" in entry:
+                        output_tokens += entry["output_tokens"]
+                    if "type" in entry and entry["type"] in ["message", "user", "assistant"]:
+                        turns += 1
+                    if "timestamp" in entry and not first_timestamp:
+                        first_timestamp = entry["timestamp"]
+                    elif "created_at" in entry and not first_timestamp:
+                        first_timestamp = entry["created_at"]
+
+            if first_timestamp:
+                if isinstance(first_timestamp, str):
+                    date = first_timestamp[:10]
+                else:
+                    date = datetime.now().strftime("%Y-%m-%d")
+            else:
+                date = datetime.fromtimestamp(jsonl_path.stat().st_mtime).strftime("%Y-%m-%d")
+
+            return SessionMetadata(
+                session_id=jsonl_path.stem,
+                date=date,
+                device=device_name,
+                project=jsonl_path.parent.name,
+                model=model,
+                tokens_input=input_tokens,
+                tokens_output=output_tokens,
+                turns=turns // 2 if turns > 0 else 0,
+            )
+        except Exception as e:
+            print(f"❌ Parse error: {e}")
+            return None
+
+    def save_to_db(self, sessions: list):
+        conn = sqlite3.connect(self.db_path)
+        for session in sessions:
+            conn.execute("""
+                INSERT OR REPLACE INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            """, (session.session_id, session.date, session.device, session.project, session.model,
+                  session.tokens_input, session.tokens_output, session.turns, session.task_summary,
+                  session.status, session.exported_at))
+        conn.commit()
+        conn.close()
+        print(f"✅ Saved {len(sessions)} sessions")
+
+if __name__ == "__main__":
+    collector = SessionCollector()
+    local_sessions = collector.collect_from_local(device_name="JON2026ASPIRE")
+    print(f"📊 Found {len(local_sessions)} sessions")
+    collector.save_to_db(local_sessions)
+
+# ============================================================================
+# src/summarizer.py - SUMMARIZER SECTION
+# ============================================================================
+
+#!/usr/bin/env python3
+"""
+Summarizer: Use Claude Haiku to generate brief task summaries.
+Cost: ~5 tokens per summary × 1000 sessions/month = <$0.01/month
+"""
+
+import json
+import sqlite3
+from pathlib import Path
+import os
+
+class SessionSummarizer:
+    def __init__(self, db_path: str = "./logs/sessions.db", batch_size: int = 10):
+        self.db_path = db_path
+        self.batch_size = batch_size
+        self.claude_projects_dir = Path.home() / ".claude" / "projects"
+
+    def get_pending_sessions(self) -> list:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("""
+            SELECT * FROM sessions WHERE status = 'pending' AND task_summary IS NULL
+            ORDER BY date DESC LIMIT ?
+        """, (self.batch_size,)).fetchall()
+        conn.close()
+        return [dict(row) for row in rows]
+
+    def extract_raw_chat_context(self, session_id: str, max_lines: int = 50) -> str:
+        jsonl_path = self.claude_projects_dir / f"{session_id}.jsonl"
+        if not jsonl_path.exists():
+            return "[Session file not found]"
+
+        lines = []
+        try:
+            with open(jsonl_path, "r") as f:
+                for line_raw in f:
+                    if not line_raw.strip():
+                        continue
+                    entry = json.loads(line_raw)
+                    if "content" in entry and isinstance(entry["content"], str):
+                        snippet = entry["content"][:100]
+                        role = entry.get("role", "?")
+                        lines.append(f"{role}: {snippet}")
+            return "\n".join(lines[-max_lines:])
+        except Exception as e:
+            return f"[Error: {e}]"
+
+    def summarize_batch(self, sessions: list) -> dict:
+        # TODO: Implement Haiku API call
+        # from anthropic import Anthropic
+        # client = Anthropic()
+        # For now, placeholder summaries
+        summaries = {}
+        for session in sessions:
+            placeholder = f"Work on {session['project']} ({session['model']})"
+            summaries[session["session_id"]] = placeholder
+            print(f"  📝 {session['session_id'][:8]}... → {placeholder}")
+        return summaries
+
+    def save_summaries(self, summaries: dict):
+        conn = sqlite3.connect(self.db_path)
+        for session_id, summary_text in summaries.items():
+            conn.execute("""
+                UPDATE sessions SET task_summary = ?, status = 'summarized'
+                WHERE session_id = ?
+            """, (summary_text, session_id))
+        conn.commit()
+        conn.close()
+        print(f"✅ Saved {len(summaries)} summaries")
+
+    def run(self):
+        pending = self.get_pending_sessions()
+        if not pending:
+            print("✅ No pending sessions")
+            return
+        print(f"📊 Summarizing {len(pending)} sessions...")
+        summaries = self.summarize_batch(pending)
+        self.save_summaries(summaries)
+
+if __name__ == "__main__":
+    summarizer = SessionSummarizer()
+    summarizer.run()
+
+# ============================================================================
+# src/exporter.py - EXPORTER SECTION
+# ============================================================================
+
+#!/usr/bin/env python3
+"""
+Exporter: Push summarized sessions to Open Brain MCP.
+"""
+
+import json
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+class SessionExporter:
+    def __init__(self, db_path: str = "./logs/sessions.db", api_url: Optional[str] = None):
+        self.db_path = db_path
+        self.api_url = api_url or "https://ndcwehraiwlhlxjgoykp.supabase.co/functions/v1/open-brain-mcp"
+
+    def get_ready_for_export(self, limit: int = 50) -> list:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("""
+            SELECT * FROM sessions WHERE status = 'summarized' AND exported_at IS NULL
+            ORDER BY date DESC LIMIT ?
+        """, (limit,)).fetchall()
+        conn.close()
+        return [dict(row) for row in rows]
+
+    def format_for_openbrain(self, session: dict) -> dict:
+        return {
+            "type": "claude_code_session",
+            "date": session["date"],
+            "device": session["device"],
+            "project": session["project"],
+            "model": session["model"],
+            "tokens_used": session["tokens_input"] + session["tokens_output"],
+            "turns": session["turns"],
+            "task": session["task_summary"],
+            "metadata": {
+                "session_id": session["session_id"],
+                "input_tokens": session["tokens_input"],
+                "output_tokens": session["tokens_output"],
+            }
+        }
+
+    def push_batch(self, sessions: list) -> bool:
+        print(f"📤 Pushing {len(sessions)} sessions to Open Brain...")
+        for session in sessions:
+            formatted = self.format_for_openbrain(session)
+            print(f"  → {formatted['date']} | {formatted['device']} | {formatted['tokens_used']} tokens")
+        # TODO: Uncomment for actual API push
+        # import requests
+        # response = requests.post(self.api_url, json={"thoughts": [self.format_for_openbrain(s) for s in sessions]})
+        return True
+
+    def mark_exported(self, session_ids: list):
+        conn = sqlite3.connect(self.db_path)
+        now = datetime.utcnow().isoformat()
+        for session_id in session_ids:
+            conn.execute("UPDATE sessions SET exported_at = ? WHERE session_id = ?", (now, session_id))
+        conn.commit()
+        conn.close()
+        print(f"✅ Marked {len(session_ids)} as exported")
+
+    def run(self):
+        ready = self.get_ready_for_export()
+        if not ready:
+            print("✅ No sessions ready for export")
+            return
+        success = self.push_batch(ready)
+        if success:
+            session_ids = [s["session_id"] for s in ready]
+            self.mark_exported(session_ids)
+
+if __name__ == "__main__":
+    exporter = SessionExporter()
+    exporter.run()
+
+# ============================================================================
+# src/scheduler.py - SCHEDULER SECTION
+# ============================================================================
+
+#!/usr/bin/env python3
+"""
+Scheduler: Weekly pipeline orchestrator using APScheduler.
+Flow: collector → summarizer → exporter
+"""
+
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parent))
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
+import logging
+from datetime import datetime
+
+from collector import SessionCollector
+from summarizer import SessionSummarizer
+from exporter import SessionExporter
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+def run_pipeline():
+    logger.info("=" * 60)
+    logger.info(f"🚀 Starting pipeline at {datetime.now().isoformat()}")
+    logger.info("=" * 60)
+    
+    try:
+        logger.info("Step 1: Collecting sessions...")
+        collector = SessionCollector()
+        local_sessions = collector.collect_from_local(device_name="JON2026ASPIRE")
+        collector.save_to_db(local_sessions)
+        
+        logger.info("Step 2: Generating summaries...")
+        summarizer = SessionSummarizer()
+        summarizer.run()
+        
+        logger.info("Step 3: Exporting to Open Brain...")
+        exporter = SessionExporter()
+        exporter.run()
+        
+        logger.info("✅ Pipeline complete")
+    except Exception as e:
+        logger.error(f"❌ Pipeline failed: {e}", exc_info=True)
+
+def start_scheduler(run_now: bool = False):
+    scheduler = BackgroundScheduler()
+    job = scheduler.add_job(
+        run_pipeline,
+        trigger=CronTrigger(day_of_week='sun', hour=22, minute=0),
+        id='openbrain_pipeline',
+        name='OpenBrain Session Pipeline',
+        replace_existing=True
+    )
+    
+    logger.info(f"📅 Scheduled: {job}")
+    logger.info(f"⏰ Next run: {job.next_run_time}")
+    scheduler.start()
+    
+    if run_now:
+        logger.info("Running pipeline immediately...")
+        run_pipeline()
+    
+    try:
+        scheduler.print_jobs()
+        while True:
+            import time
+            time.sleep(1)
+    except KeyboardInterrupt:
+        logger.info("Shutting down...")
+        scheduler.shutdown()
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--run-now", action="store_true", help="Run immediately")
+    parser.add_argument("--test", action="store_true", help="One-shot mode")
+    args = parser.parse_args()
+    
+    if args.test:
+        run_pipeline()
+    else:
+        start_scheduler(run_now=args.run_now)

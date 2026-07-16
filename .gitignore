@@ -17,3 +17,5 @@ Thumbs.db
 /daily/*.md
 /daily/*.json
 !/daily/README.md
+__pycache__/
+*.pyc
